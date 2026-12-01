@@ -1,0 +1,47 @@
+# iTerminal — Windows Terminal with tmux control mode (`tmux -CC`)
+
+This is a personal, experimental fork of [microsoft/terminal](https://github.com/microsoft/terminal).
+The goal: iTerm2-style tmux integration, where tmux windows become native Windows Terminal
+tabs and tmux panes become native panes. Scrolling, selection, search and copy/paste are
+handled natively by Windows Terminal instead of by tmux.
+
+**Not affiliated with or endorsed by Microsoft.** Not an official Windows Terminal build.
+
+## Status
+
+The `tmux-cc` branch is based on
+[microsoft/terminal#18928](https://github.com/microsoft/terminal/pull/18928) by
+[@joexue](https://github.com/joexue). That PR adds tmux control mode support and tracks
+[microsoft/terminal#3656](https://github.com/microsoft/terminal/issues/3656). This fork merges the
+PR with current upstream `main`, ports it to upstream's newer control and settings APIs, and
+then adds work towards iTerm2 feature parity.
+
+Changes made in this fork beyond the original PR were written with AI assistance (Claude).
+In line with upstream's [AI usage policy](AGENTS.md), they are **not** submitted to microsoft/terminal.
+
+## Getting a build
+
+Every push to `tmux-cc` builds on GitHub Actions (`.github/workflows/tmux-build.yml`).
+From the latest successful run, download the `*.zip` artifact (portable build). Extract it on a
+Windows 10 (19041+) / Windows 11 machine and run `WindowsTerminal.exe`. Nothing is installed:
+the portable build keeps its settings next to the executable.
+
+## Using tmux control mode
+
+1. Settings → your profile (e.g. an SSH or WSL profile) → **Allow Tmux Control**: on (in the profile's terminal emulation settings).
+   Or add `"AllowTmuxControl": true` to the profile in `settings.json`.
+2. In that profile, connect to a machine with tmux (tested with tmux 3.4) and run
+   `tmux -CC` (new session) or `tmux -CC attach`.
+3. tmux windows open as native tabs and tmux panes as native panes.
+
+## Roadmap towards iTerm2 parity
+
+- [x] Attach / new session, split, resize, close, window rename
+- [x] Scrollback history restored on attach (`capture-pane`)
+- [ ] Flow control (`%pause` / `%continue`, `refresh-client -f pause-after`) for heavy output
+- [ ] `%extended-output`
+- [ ] Hex-encoded `send-keys -H` input (robust Unicode / control chars)
+- [ ] Multiple native windows per session (iTerm2 `@affinities`)
+- [ ] Gateway menu (detach / force quit / command), keybindings for tmux actions
+- [ ] Unicode in the DCS path
+- [ ] Tests for the protocol parser

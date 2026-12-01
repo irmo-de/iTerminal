@@ -1,0 +1,84 @@
+name: tmux-cc build
+# Lean build for the tmux control-mode fork: x64 only, Dev branding
+# (which enables Feature_TmuxControl), producing a portable ZIP + MSIX.
+on:
+  push:
+    branches:
+      - tmux-cc
+      - 'tmux/**'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: ${{github.workflow}}-${{github.ref}}
+  cancel-in-progress: true
+
+env:
+  XES_APPXMANIFESTVERSION: 0.0.1.0
+  XES_PACKAGEVERSIONNUMBER: 0.0.0.1-tmux
+  WT_BRANDING: Dev
+  BUILD_CONFIGURATION: Release
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    name: Build ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64]
+    env:
+      DEVSHELL_ARCH: ${{ matrix.arch }}
+      BUILD_PLATFORM: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - run: |-
+          $vsWhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          $devShell = & $vsWhere -products * -latest -prerelease -find **\*DevShell.dll
+          $instance = & $vsWhere -path $devShell -property instanceId
+          "VS_INSTANCE=$instance" >> "$env:GITHUB_ENV"
+          "VS_DEVSHELL=$devShell" >> "$env:GITHUB_ENV"
+        name: Discover Visual Studio
+
+      - uses: ./.github/actions/terminal-restore-nuget-vcpkg
+        name: Restore NuGet and vcpkg
+        with:
+          arch: ${{ matrix.arch }}
+          config: ${{ env.BUILD_CONFIGURATION }}
+          vs-instance: ${{ env.VS_INSTANCE }}
+          vs-devshell: ${{ env.VS_DEVSHELL }}
+
+      - run: |-
+          Import-Module $env:VS_DEVSHELL
+          Enter-VsDevShell $env:VS_INSTANCE -SkipAutomaticLocation -DevCmdArguments "-arch=${{ env.DEVSHELL_ARCH }} -host_arch=x64"
+          & msbuild OpenConsole.slnx `
+            "/p:Platform=${{ matrix.arch }}" `
+            /p:Configuration=${{ env.BUILD_CONFIGURATION }} `
+            /p:WindowsTerminalOfficialBuild=true `
+            /p:WindowsTerminalBranding=${{ env.WT_BRANDING }} `
+            /p:OpenConsoleCleanPCH=true `
+            /p:OpenConsoleBuildUnsignedPackage=true `
+            /clp:Verbosity=Minimal `
+            /m `
+            /bl:msbuild.binlog
+        name: Build
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ failure() }}
+        with:
+          name: logs-${{matrix.arch}}
+          path: |-
+            msbuild.binlog
+            obj/${{matrix.arch}}/vcpkg/**/*.log
+
+      # Produces the unsigned MSIX and the portable ZIP (run WindowsTerminal.exe
+      # straight from the extracted folder; no install required).
+      - uses: ./.github/actions/terminal-package-msix-and-portable
+        name: Package MSIX and portable ZIP
+        with:
+          unpackaged-build-arguments: -PortableMode
+          arch: ${{matrix.arch}}
