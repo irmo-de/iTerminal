@@ -1196,7 +1196,7 @@ namespace winrt::TerminalApp::implementation
             return;
         }
 
-        _control.RawWriteString(cmd);
+        _control.WriteInputStringWithoutBroadcast(cmd, winrt::Microsoft::Terminal::Control::WriteInputStringType::Raw);
         _commandQueue.push_back(ResponseInfo{
             .type = ResponseInfoType::Ignore,
         });
@@ -1214,7 +1214,7 @@ namespace winrt::TerminalApp::implementation
             return;
         }
 
-        _control.RawWriteString(cmd);
+        _control.WriteInputStringWithoutBroadcast(cmd, winrt::Microsoft::Terminal::Control::WriteInputStringType::Raw);
         _commandQueue.push_back(info);
     }
 
@@ -1306,7 +1306,7 @@ namespace winrt::TerminalApp::implementation
         auto& p = _attachedPanes.try_emplace(paneId).first->second;
         assert(p.windowId == -1);
 
-        const auto controlSettings = Settings::TerminalSettings::CreateWithProfile(_page._settings, _profile);
+        const auto controlSettings = Settings::TerminalSettings::CreateWithProfile(_page._settings, _page._currentWindowSettings(), _profile);
         p.windowId = windowId;
         p.paneId = paneId;
         p.connection = winrt::make_self<TmuxConnection>();
