@@ -28,11 +28,14 @@ the portable build keeps its settings next to the executable.
 
 ## Using tmux control mode
 
-1. Settings → your profile (e.g. an SSH or WSL profile) → **Allow Tmux Control**: on (in the profile's terminal emulation settings).
-   Or add `"AllowTmuxControl": true` to the profile in `settings.json`.
-2. In that profile, connect to a machine with tmux (tested with tmux 3.4) and run
-   `tmux -CC` (new session) or `tmux -CC attach`.
-3. tmux windows open as native tabs and tmux panes as native panes.
+1. Enable **Allow Tmux Control** for the profile of the tab you will run `ssh` in (e.g. PowerShell),
+   or for all profiles: Settings → Profiles → **Defaults** → Terminal Emulation → **Allow Tmux Control**.
+   In `settings.json`: `"profiles": { "defaults": { "AllowTmuxControl": true } }`.
+   If it is off, `tmux -CC` output is silently swallowed and the tab appears to hang.
+2. In such a tab, connect to a machine with tmux (tested with tmux 3.4) and run tmux in control mode, e.g.
+   `ssh -t host "tmux -CC new -A -s main"` (attach to session `main`, creating it if needed).
+3. The original tab shows `Running in tmux control mode; Press 'q' to detach:` and stays as the
+   control tab. tmux windows open as native tabs and tmux panes as native panes.
 
 ## Roadmap towards iTerm2 parity
 

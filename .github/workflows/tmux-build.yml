@@ -6,6 +6,8 @@ on:
     branches:
       - tmux-cc
       - 'tmux/**'
+    paths-ignore:
+      - '**.md'
   workflow_dispatch:
 
 permissions:
