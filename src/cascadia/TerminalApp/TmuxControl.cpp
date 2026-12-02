@@ -12,6 +12,10 @@
 #include "TmuxConnection.h"
 #include "../TerminalSettingsAppAdapterLib/TerminalSettings.h"
 
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 using namespace winrt::Microsoft::Terminal;
 using namespace winrt::Microsoft::Terminal::Control;
 using namespace winrt::Microsoft::Terminal::Settings::Model;
@@ -33,6 +37,199 @@ static const int StaticMenuCount = 4; // "Separator" "Settings" "Command Palette
 #else
 #define print_debug(s, ...)
 #endif
+
+// Debug channel for the tmux control mode integration.
+//
+// Set the environment variable ITERMINAL_TMUX_LOG to a file path (e.g. on a network share)
+// before starting Terminal and all control mode traffic plus internal events get appended
+// to that file. Keys sent to panes are redacted unless ITERMINAL_TMUX_LOG_KEYS=1 is set.
+//
+// Line format: "HH:MM:SS.mmm TID TAG text", where TAG is one of:
+//   <<  line received from tmux      >>  command sent to tmux
+//   ==  response matched to command  !!  error / dropped data
+//   ??  unhandled notification       ##  internal event / state dump
+//
+// Writes happen on a background thread so that a slow file system never stalls the UI.
+class TmuxDebugLog
+{
+public:
+    static TmuxDebugLog& Get()
+    {
+        // Intentionally leaked: the writer thread must never be joined during DLL unload.
+        static auto* const instance = new TmuxDebugLog();
+        return *instance;
+    }
+
+    bool Enabled() const noexcept
+    {
+        return _enabled;
+    }
+
+    bool LogKeys() const noexcept
+    {
+        return _logKeys;
+    }
+
+    const std::wstring& Path() const noexcept
+    {
+        return _path;
+    }
+
+    // Logs a single line. Control characters in `text` are escaped.
+    void Write(const wchar_t* tag, std::wstring_view text)
+    {
+        if (!_enabled)
+        {
+            return;
+        }
+
+        auto line = _prefix(tag);
+        line.reserve(line.size() + text.size() + 2);
+
+        for (const auto ch : text)
+        {
+            switch (ch)
+            {
+            case L'\x1b':
+                line.append(L"\\e");
+                break;
+            case L'\r':
+                line.append(L"\\r");
+                break;
+            case L'\n':
+                line.append(L"\\n");
+                break;
+            case L'\t':
+                line.append(L"\\t");
+                break;
+            default:
+                if (ch < L' ' || ch == L'\x7f')
+                {
+                    wchar_t buf[8];
+                    swprintf_s(buf, L"\\x%02x", static_cast<unsigned int>(ch));
+                    line.append(buf);
+                }
+                else
+                {
+                    line.push_back(ch);
+                }
+                break;
+            }
+        }
+
+        line.append(L"\r\n");
+        _enqueue(line);
+    }
+
+    // Logs a multi-line block verbatim (used for state dumps).
+    void WriteBlock(const wchar_t* tag, std::wstring_view text)
+    {
+        if (!_enabled)
+        {
+            return;
+        }
+
+        auto block = _prefix(tag);
+        block.append(L"BEGIN BLOCK\r\n");
+        block.append(text);
+        if (!text.ends_with(L'\n'))
+        {
+            block.append(L"\r\n");
+        }
+        block.append(_prefix(tag));
+        block.append(L"END BLOCK\r\n");
+        _enqueue(block);
+    }
+
+private:
+    TmuxDebugLog()
+    {
+        wchar_t path[2048];
+        const auto len = GetEnvironmentVariableW(L"ITERMINAL_TMUX_LOG", &path[0], ARRAYSIZE(path));
+        if (len == 0 || len >= ARRAYSIZE(path))
+        {
+            return;
+        }
+
+        _file.reset(CreateFileW(&path[0], FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!_file)
+        {
+            return;
+        }
+
+        wchar_t keys[8];
+        const auto keysLen = GetEnvironmentVariableW(L"ITERMINAL_TMUX_LOG_KEYS", &keys[0], ARRAYSIZE(keys));
+        _logKeys = keysLen > 0 && keysLen < ARRAYSIZE(keys) && keys[0] == L'1';
+
+        _path.assign(&path[0], len);
+        _enabled = true;
+        std::thread{ [this] { _run(); } }.detach();
+
+        Write(L"##", fmt::format(FMT_COMPILE(L"log opened, pid={} logKeys={}"), GetCurrentProcessId(), _logKeys));
+    }
+
+    static std::wstring _prefix(const wchar_t* tag)
+    {
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        wchar_t buf[64];
+        swprintf_s(buf, L"%02u:%02u:%02u.%03u %5lu %s ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, GetCurrentThreadId(), tag);
+        return std::wstring{ &buf[0] };
+    }
+
+    void _enqueue(const std::wstring& text)
+    {
+        const auto wideLen = static_cast<int>(text.size());
+        const auto utf8Len = WideCharToMultiByte(CP_UTF8, 0, text.data(), wideLen, nullptr, 0, nullptr, nullptr);
+        if (utf8Len <= 0)
+        {
+            return;
+        }
+
+        {
+            const std::lock_guard lock{ _mutex };
+            const auto offset = _pending.size();
+            _pending.resize(offset + static_cast<size_t>(utf8Len));
+            WideCharToMultiByte(CP_UTF8, 0, text.data(), wideLen, _pending.data() + offset, utf8Len, nullptr, nullptr);
+        }
+        _cv.notify_one();
+    }
+
+    void _run()
+    {
+        std::string batch;
+        for (;;)
+        {
+            {
+                std::unique_lock lock{ _mutex };
+                _cv.wait(lock, [this] { return !_pending.empty(); });
+                batch.swap(_pending);
+            }
+
+            DWORD written = 0;
+            WriteFile(_file.get(), batch.data(), static_cast<DWORD>(batch.size()), &written, nullptr);
+            batch.clear();
+        }
+    }
+
+    bool _enabled = false;
+    bool _logKeys = false;
+    std::wstring _path;
+    wil::unique_hfile _file;
+    std::mutex _mutex;
+    std::condition_variable _cv;
+    std::string _pending;
+};
+
+#define tmux_log(tag, ...)                                      \
+    do                                                          \
+    {                                                           \
+        auto& _tmuxLog = TmuxDebugLog::Get();                   \
+        if (_tmuxLog.Enabled())                                 \
+        {                                                       \
+            _tmuxLog.Write(tag, fmt::format(__VA_ARGS__));      \
+        }                                                       \
+    } while (0)
 
 static std::wstring_view split_line(std::wstring_view& remaining)
 {
@@ -181,8 +378,18 @@ namespace winrt::TerminalApp::implementation
 
         // Our LF search logic is unable to recognize the lone ESC character
         // (= ST = end) as its own line. Let's just special case it here.
+        // Any data preceding the ESC in the same chunk is processed first.
         if (str.ends_with(L'\x1b'))
         {
+            if (str.size() > 1)
+            {
+                FeedInput(str.substr(0, str.size() - 1));
+            }
+            if (!_lineBuffer.empty())
+            {
+                tmux_log(L"!!", L"partial line discarded at end of control mode: {}", _lineBuffer);
+                _lineBuffer.clear();
+            }
             _parseLine(std::wstring{ L"\x1b" });
             return;
         }
@@ -300,6 +507,9 @@ namespace winrt::TerminalApp::implementation
             co_return;
         }
 
+        // Logged here, on the connection thread, so that the log preserves arrival order.
+        tmux_log(L"<<", L"{}", line);
+
         const auto self = shared_from_this();
         co_await wil::resume_foreground(_dispatcherQueue);
 
@@ -320,6 +530,8 @@ namespace winrt::TerminalApp::implementation
             }
             else if (til::equals(type, L"%error"))
             {
+                tmux_log(L"!!", L"%error for command #{} (state={}): {}", _commandQueue.empty() ? -1 : static_cast<int>(_commandQueue.front().type), static_cast<int>(_state), _responseBuffer);
+
                 // In theory our commands should not result in errors.
                 if (_state != State::Init)
                 {
@@ -421,7 +633,12 @@ namespace winrt::TerminalApp::implementation
         }
         else if (til::equals(type, L"\033"))
         {
+            tmux_log(L"##", L"end of control mode (ST), detaching");
             _handleDetach();
+        }
+        else
+        {
+            tmux_log(L"??", L"unhandled: {}", line);
         }
     }
 
@@ -462,11 +679,19 @@ namespace winrt::TerminalApp::implementation
         _profile.Icon(MediaResourceHelper::FromString(L"\uF714"));
         _profile.Name(L"TmuxTab");
 
-        // Intercept the control terminal's input, ignore all user input, except 'q' as detach command.
+        tmux_log(L"##", L"attach: page={:.1f}x{:.1f} font={:.2f}x{:.2f} thickness={:.2f},{:.2f} -> terminal={}x{} cells",
+                 width, height, _fontWidth, _fontHeight, _thickness.Left, _thickness.Top, _terminalWidth, _terminalHeight);
+
+        // Intercept the control terminal's input, ignore all user input, except
+        // 'q' as detach command and 'd' to write a debug dump to the debug log.
         _detachKeyDownRevoker = _control.KeyDown([this](auto, auto& e) {
             if (e.Key() == VirtualKey::Q)
             {
                 _sendIgnoreResponse(L"detach\n");
+            }
+            else if (e.Key() == VirtualKey::D)
+            {
+                _debugDump();
             }
             e.Handled(true);
         });
@@ -482,6 +707,9 @@ namespace winrt::TerminalApp::implementation
             _thickness.Top = _thickness.Bottom = std::max(0.0f, (_fontHeight - 2 * PaneBorderSize) / 2);
             _terminalWidth = static_cast<til::CoordType>(floor((width - _thickness.Left - _thickness.Right) / _fontWidth));
             _terminalHeight = static_cast<til::CoordType>(floor((height - _thickness.Top - _thickness.Bottom) / _fontHeight));
+
+            tmux_log(L"##", L"page resized: page={:.1f}x{:.1f} font={:.2f}x{:.2f} -> terminal={}x{} cells",
+                     width, height, _fontWidth, _fontHeight, _terminalWidth, _terminalHeight);
 
             _sendSetOption(fmt::format(FMT_COMPILE(L"default-size {}x{}"), _terminalWidth, _terminalHeight));
 
@@ -509,10 +737,17 @@ namespace winrt::TerminalApp::implementation
 
         _controlTab = _page._GetTabImpl(_page._GetFocusedTab());
         _control.InjectTextAtCursor(RS_(L"TmuxControlInfo"));
+
+        if (const auto& log = TmuxDebugLog::Get(); log.Enabled())
+        {
+            _control.InjectTextAtCursor(fmt::format(FMT_COMPILE(L"\r\n[debug] logging to {}; press 'd' to dump state\r\n"), log.Path()));
+        }
     }
 
     void TmuxControl::_handleDetach()
     {
+        tmux_log(L"##", L"detach: {} windows, {} panes, {} pending commands", _attachedWindows.size(), _attachedPanes.size(), _commandQueue.size());
+
         // WARNING: The Pane/AttachedPane destructors are highly non-trivial. Due to how they drop the potentially last
         // reference to TermControl, they may close the TmuxConnection, which in turn calls back into TmuxControl.
         // To make the destruction predictable, we extend their lifetime until after we cleared out everything.
@@ -692,12 +927,15 @@ namespace winrt::TerminalApp::implementation
         if (_commandQueue.empty())
         {
             // tmux should theoretically not send us any output blocks unprompted.
+            tmux_log(L"!!", L"response without a pending command ({} chars)", response.size());
             assert(false);
             return;
         }
 
         const auto info = _commandQueue.front();
         _commandQueue.pop_front();
+
+        tmux_log(L"==", L"response for command type {} ({} chars), {} commands still pending", static_cast<int>(info.type), response.size(), _commandQueue.size());
 
         switch (info.type)
         {
@@ -1184,9 +1422,36 @@ namespace winrt::TerminalApp::implementation
         _sendIgnoreResponse(buf);
     }
 
+    void TmuxControl::_logSend(std::wstring_view cmd)
+    {
+        auto& log = TmuxDebugLog::Get();
+        if (!log.Enabled())
+        {
+            return;
+        }
+
+        if (!_control)
+        {
+            log.Write(L"!!", fmt::format(FMT_COMPILE(L"dropped (no control): {}"), cmd));
+            return;
+        }
+
+        // Keys typed into panes may contain passwords. Only log them if explicitly requested.
+        if (cmd.starts_with(L"send-key ") && !log.LogKeys())
+        {
+            const auto keys = std::count(cmd.begin(), cmd.end(), L' ') - 2;
+            const auto target = til::safe_slice_abs(cmd, 9, cmd.find(L' ', 12));
+            log.Write(L">>", fmt::format(FMT_COMPILE(L"send-key {} <{} keys redacted>"), target, keys));
+            return;
+        }
+
+        log.Write(L">>", cmd);
+    }
+
     void TmuxControl::_sendIgnoreResponse(wil::zwstring_view cmd)
     {
         print_debug(L">>> {}", cmd);
+        _logSend(cmd);
 
         if (!_control)
         {
@@ -1205,6 +1470,7 @@ namespace winrt::TerminalApp::implementation
     void TmuxControl::_sendWithResponseInfo(wil::zwstring_view cmd, ResponseInfo info)
     {
         print_debug(L">>> {}", cmd);
+        _logSend(cmd);
 
         if (!_control)
         {
@@ -1223,6 +1489,7 @@ namespace winrt::TerminalApp::implementation
         const auto search = _attachedPanes.find(paneId);
         if (search == _attachedPanes.end())
         {
+            tmux_log(L"##", L"output for unknown pane %{} stashed ({} chars)", paneId, text.size());
             _attachedPanes.emplace(paneId, AttachedPane{ paneId, std::wstring{ text } });
             return;
         }
@@ -1314,6 +1581,8 @@ namespace winrt::TerminalApp::implementation
 
         const auto pane = std::make_shared<Pane>(winrt::make<TerminalPaneContent>(_profile, _page._terminalSettingsCache, p.control));
 
+        tmux_log(L"##", L"pane %{} created in window @{} (backlog {} chars)", paneId, windowId, p.outputBacklog.size());
+
         p.connection->TerminalInput([this, paneId](const winrt::array_view<const char16_t> keys) {
             _sendSendKey(paneId, winrt_array_to_wstring_view(keys));
         });
@@ -1325,6 +1594,12 @@ namespace winrt::TerminalApp::implementation
                 return;
             }
             search->second.initialized = true;
+            if (const auto& c = search->second.control)
+            {
+                const auto vp = c.ViewportSize();
+                tmux_log(L"##", L"pane %{} initialized: control={}x{} cells, xaml={:.1f}x{:.1f}, backlog {} chars, ignoreOutput={}",
+                         paneId, vp.Width, vp.Height, c.ActualWidth(), c.ActualHeight(), search->second.outputBacklog.size(), search->second.ignoreOutput);
+            }
             if (!search->second.outputBacklog.empty())
             {
                 _deliverOutputToPane(paneId, std::move(search->second.outputBacklog));
@@ -1349,18 +1624,31 @@ namespace winrt::TerminalApp::implementation
         });
 
         p.control.SizeChanged([this, paneId](auto, const Xaml::SizeChangedEventArgs& args) {
+            const auto newSize = args.NewSize();
+            const auto prevSize = args.PreviousSize();
+
             if (_state != State::Attached)
             {
+                tmux_log(L"##", L"pane %{} xaml size {:.1f}x{:.1f} -> {:.1f}x{:.1f} ignored (not attached yet)", paneId, prevSize.Width, prevSize.Height, newSize.Width, newSize.Height);
                 return;
             }
             // Ignore the new created
-            if (args.PreviousSize().Width == 0 || args.PreviousSize().Height == 0)
+            if (prevSize.Width == 0 || prevSize.Height == 0)
             {
+                tmux_log(L"##", L"pane %{} xaml size -> {:.1f}x{:.1f} ignored (first layout)", paneId, newSize.Width, newSize.Height);
                 return;
             }
 
-            const auto width = static_cast<til::CoordType>(lrint((args.NewSize().Width - 2 * _thickness.Left) / _fontWidth));
-            const auto height = static_cast<til::CoordType>(lrint((args.NewSize().Height - 2 * _thickness.Top) / _fontHeight));
+            const auto width = static_cast<til::CoordType>(lrint((newSize.Width - 2 * _thickness.Left) / _fontWidth));
+            const auto height = static_cast<til::CoordType>(lrint((newSize.Height - 2 * _thickness.Top) / _fontHeight));
+
+            if (const auto search = _attachedPanes.find(paneId); search != _attachedPanes.end() && search->second.control)
+            {
+                const auto vp = search->second.control.ViewportSize();
+                tmux_log(L"##", L"pane %{} xaml size {:.1f}x{:.1f} -> {:.1f}x{:.1f}: sending {}x{}, control currently {}x{} cells",
+                         paneId, prevSize.Width, prevSize.Height, newSize.Width, newSize.Height, width, height, vp.Width, vp.Height);
+            }
+
             _sendResizePane(paneId, width, height);
         });
 
@@ -1375,6 +1663,73 @@ namespace winrt::TerminalApp::implementation
         });
 
         return { p, pane };
+    }
+
+    // Writes Terminal's view of every tmux pane into the debug log and asks tmux for
+    // its own view of the same panes (the replies show up as "<<" lines right after).
+    void TmuxControl::_debugDump()
+    {
+        auto& log = TmuxDebugLog::Get();
+        if (!log.Enabled())
+        {
+            _control.InjectTextAtCursor(L"\r\n[debug] logging is disabled: set ITERMINAL_TMUX_LOG and restart Terminal\r\n");
+            return;
+        }
+
+        log.Write(L"##", fmt::format(FMT_COMPILE(L"DUMP state={} session=${} activeWindow=@{} activePane=%{} terminal={}x{} font={:.2f}x{:.2f} thickness={:.2f},{:.2f} page={:.1f}x{:.1f} tabContent={:.1f}x{:.1f} pending={}"),
+                                     static_cast<int>(_state),
+                                     _sessionId,
+                                     _activeWindowId,
+                                     _activePaneId,
+                                     _terminalWidth,
+                                     _terminalHeight,
+                                     _fontWidth,
+                                     _fontHeight,
+                                     _thickness.Left,
+                                     _thickness.Top,
+                                     _page.ActualWidth(),
+                                     _page.ActualHeight(),
+                                     _page._tabContent.ActualWidth(),
+                                     _page._tabContent.ActualHeight(),
+                                     _commandQueue.size()));
+
+        for (const auto& [paneId, p] : _attachedPanes)
+        {
+            if (!p.control)
+            {
+                log.Write(L"##", fmt::format(FMT_COMPILE(L"DUMP pane %{} window @{}: no control (backlog {} chars)"), paneId, p.windowId, p.outputBacklog.size()));
+                continue;
+            }
+
+            const auto vp = p.control.ViewportSize();
+            const auto xamlWidth = p.control.ActualWidth();
+            const auto xamlHeight = p.control.ActualHeight();
+            log.Write(L"##", fmt::format(FMT_COMPILE(L"DUMP pane %{} window @{}: control={}x{} cells, xaml={:.1f}x{:.1f}, formula={}x{}, initialized={} ignoreOutput={} backlog={} bufferHeight={} scrollOffset={}"),
+                                         paneId,
+                                         p.windowId,
+                                         vp.Width,
+                                         vp.Height,
+                                         xamlWidth,
+                                         xamlHeight,
+                                         lrint((xamlWidth - 2 * _thickness.Left) / _fontWidth),
+                                         lrint((xamlHeight - 2 * _thickness.Top) / _fontHeight),
+                                         p.initialized,
+                                         p.ignoreOutput,
+                                         p.outputBacklog.size(),
+                                         p.control.BufferHeight(),
+                                         p.control.ScrollOffset()));
+            log.WriteBlock(L"##", p.control.DebugDumpViewport());
+        }
+
+        _sendIgnoreResponse(L"list-clients -F 'TMUXVIEW client #{client_name} #{client_width}x#{client_height} control=#{client_control_mode} session=#{session_id}'\n");
+        _sendIgnoreResponse(L"list-windows -a -F 'TMUXVIEW window #{window_id} #{window_width}x#{window_height} active=#{window_active} layout=#{window_layout} name=#{window_name}'\n");
+        _sendIgnoreResponse(L"list-panes -a -F 'TMUXVIEW pane #{pane_id} #{window_id} #{pane_width}x#{pane_height} cursor=#{cursor_x},#{cursor_y} alt=#{alternate_on} active=#{pane_active} history=#{history_size} cmd=#{pane_current_command}'\n");
+        for (const auto& [paneId, p] : _attachedPanes)
+        {
+            _sendIgnoreResponse(fmt::format(FMT_COMPILE(L"capture-pane -p -t %{}\n"), paneId));
+        }
+
+        _control.InjectTextAtCursor(L"\r\n[debug] state dump written\r\n");
     }
 
     void TmuxControl::_openNewTerminalViaDropdown()

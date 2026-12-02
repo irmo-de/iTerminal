@@ -37,6 +37,25 @@ the portable build keeps its settings next to the executable.
 3. The original tab shows `Running in tmux control mode; Press 'q' to detach:` and stays as the
    control tab. tmux windows open as native tabs and tmux panes as native panes.
 
+## Debug log
+
+Set `ITERMINAL_TMUX_LOG` to a file path, then start Terminal (close every running instance first).
+All control-mode traffic and internal events get appended to that file:
+
+```powershell
+setx ITERMINAL_TMUX_LOG "\\server\share\iterminal-tmux.log"   # persistent, for new processes
+# or, for a single run:
+$env:ITERMINAL_TMUX_LOG = "$env:TEMP\iterminal-tmux.log"; .\WindowsTerminal.exe
+```
+
+- In the control tab, press **`d`** to write a state dump. It contains, for every pane, Terminal's
+  cell size and the exact visible rows, followed by tmux's own view (`list-panes`, `capture-pane`).
+- Keys typed into panes are redacted. Set `ITERMINAL_TMUX_LOG_KEYS=1` to log them too.
+  **Careful:** the log then contains everything you type, including passwords. Pane output is
+  always logged.
+- Tags: `<<` received from tmux, `>>` sent to tmux, `==` response, `!!` error, `??` unhandled
+  notification, `##` internal event or dump.
+
 ## Roadmap towards iTerm2 parity
 
 - [x] Attach / new session, split, resize, close, window rename

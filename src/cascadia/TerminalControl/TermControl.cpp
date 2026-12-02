@@ -3642,6 +3642,11 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     {
         return _core->ReadEntireBuffer();
     }
+
+    hstring TermControl::DebugDumpViewport() const
+    {
+        return _core->DebugDumpViewport();
+    }
     Control::CommandHistoryContext TermControl::CommandHistory() const
     {
         return _core->CommandHistory();

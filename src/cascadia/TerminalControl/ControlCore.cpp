@@ -2516,6 +2516,52 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         return hstring{ str };
     }
 
+    // Debug helper for the tmux control mode integration:
+    // Returns the exact rows of the active viewport (one line per row, trailing spaces trimmed),
+    // prefixed with the viewport size and cursor position, so that it can be compared row by
+    // row against `tmux capture-pane -p`. Rows that soft-wrapped into the next one end in "\".
+    hstring ControlCore::DebugDumpViewport() const
+    {
+        const auto lock = _terminal->LockForWriting();
+        const auto state = _terminal->GetBufferAndViewport();
+        const auto& textBuffer = state.buffer;
+        const auto& viewport = state.viewport;
+        const auto cursor = textBuffer.GetCursor().GetPosition();
+
+        std::wstring str;
+        str.append(L"viewport=");
+        str.append(std::to_wstring(viewport.width()));
+        str.append(L"x");
+        str.append(std::to_wstring(viewport.height()));
+        str.append(L" cursor=");
+        str.append(std::to_wstring(cursor.x));
+        str.append(L",");
+        str.append(std::to_wstring(cursor.y - viewport.top));
+        str.append(state.isMainBuffer ? L" buffer=main" : L" buffer=alt");
+        str.append(L"\r\n");
+
+        for (auto y = viewport.top; y < viewport.bottom; ++y)
+        {
+            const auto& row = textBuffer.GetRowByOffset(y);
+            auto rowText = row.GetText();
+            const auto strEnd = rowText.find_last_not_of(UNICODE_SPACE);
+            rowText = strEnd == std::wstring_view::npos ? std::wstring_view{} : rowText.substr(0, strEnd + 1);
+
+            const auto index = std::to_wstring(y - viewport.top);
+            str.append(3 - std::min<size_t>(3, index.size()), L' ');
+            str.append(index);
+            str.append(y == cursor.y ? L">" : L"|");
+            str.append(rowText);
+            if (row.WasWrapForced())
+            {
+                str.append(L"\\");
+            }
+            str.append(L"\r\n");
+        }
+
+        return hstring{ str };
+    }
+
     // Get all of our recent commands. This will only really work if the user has enabled shell integration.
     Control::CommandHistoryContext ControlCore::CommandHistory() const
     {

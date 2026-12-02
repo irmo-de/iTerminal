@@ -127,6 +127,8 @@ namespace winrt::TerminalApp::implementation
         void _sendResizePane(int64_t paneId, til::CoordType width, til::CoordType height);
         void _sendSendKey(int64_t paneId, const std::wstring_view keys);
 
+        void _logSend(std::wstring_view cmd);
+        void _debugDump();
         void _sendIgnoreResponse(wil::zwstring_view cmd);
         void _sendWithResponseInfo(wil::zwstring_view cmd, ResponseInfo info);
 
